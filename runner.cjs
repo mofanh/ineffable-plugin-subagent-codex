@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 "use strict";
 
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
+const { isIP } = require("node:net");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const MAX_PROMPT_BYTES = 32 * 1024;
@@ -19,6 +20,54 @@ class DelegationError extends Error {
 
 function fail(code) {
   throw new DelegationError(code);
+}
+
+function readMacProxySettings() {
+  const result = spawnSync("/usr/sbin/scutil", ["--proxy"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 750,
+    maxBuffer: 32 * 1024,
+  });
+  return result.status === 0 ? result.stdout : "";
+}
+
+function codexEnvironment(environment, platform, readProxySettings) {
+  const proxyNames = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
+  if (platform !== "darwin" || proxyNames.some((name) => environment[name]?.trim())) {
+    return environment;
+  }
+
+  const output = readProxySettings();
+  const settings = Object.fromEntries(
+    Array.from(output.matchAll(/^ {2}(HTTPS?(?:Enable|Proxy|Port)) : (\S+)$/gm), ([, key, value]) => [key, value]),
+  );
+  const proxies = {};
+  for (const scheme of ["HTTP", "HTTPS"]) {
+    const host = settings[scheme + "Proxy"];
+    const port = Number(settings[scheme + "Port"]);
+    if (settings[scheme + "Enable"] !== "1" || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      continue;
+    }
+    const ipv6 = isIP(host) === 6;
+    if (!ipv6 && !/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(host)) continue;
+    const address = ipv6 ? "[" + host + "]" : host;
+    proxies[scheme + "_PROXY"] = "http://" + address + ":" + port;
+  }
+  if (Object.keys(proxies).length === 0) return environment;
+
+  const exceptionList = output.match(/^ {2}ExceptionsList : <array> \{\n([\s\S]*?)^ {2}\}/m)?.[1] ?? "";
+  const exceptions = Array.from(exceptionList.matchAll(/^ {4}\d+ : ([^\s,]+)$/gm), ([, value]) => value)
+    .filter((value) => value !== "<local>")
+    .map((value) => value.startsWith("*.") ? value.slice(1) : value);
+  const bypasses = new Set(["localhost", "127.0.0.1", "::1", ...exceptions]);
+  for (const value of [environment.NO_PROXY, environment.no_proxy]) {
+    for (const host of (value ?? "").split(",")) {
+      if (host.trim()) bypasses.add(host.trim());
+    }
+  }
+  const bypass = Array.from(bypasses).join(",");
+  return { ...environment, ...proxies, NO_PROXY: bypass, no_proxy: bypass };
 }
 
 async function readTask(stream) {
@@ -74,6 +123,7 @@ async function* messages(stream) {
 class AppServer {
   constructor() {
     this.child = spawn("codex", ["app-server", "--listen", "stdio://"], {
+      env: codexEnvironment(process.env, process.platform, readMacProxySettings),
       stdio: ["pipe", "pipe", "ignore"],
     });
     this.child.stdin.on("error", () => {});
@@ -237,13 +287,17 @@ async function main() {
   return withServer((server) => server.run(task.prompt));
 }
 
-main().then((result) => {
-  const output = JSON.stringify(result);
-  process.stdout.write(Buffer.byteLength(output) <= MAX_RESULT_BYTES
-    ? output : JSON.stringify({ status: "failed", code: "invalid_result" }));
-}, (error) => {
-  process.stdout.write(JSON.stringify({
-    status: "failed",
-    code: error instanceof DelegationError ? error.code : "backend_failed",
-  }));
-});
+if (require.main === module) {
+  main().then((result) => {
+    const output = JSON.stringify(result);
+    process.stdout.write(Buffer.byteLength(output) <= MAX_RESULT_BYTES
+      ? output : JSON.stringify({ status: "failed", code: "invalid_result" }));
+  }, (error) => {
+    process.stdout.write(JSON.stringify({
+      status: "failed",
+      code: error instanceof DelegationError ? error.code : "backend_failed",
+    }));
+  });
+}
+
+module.exports = { codexEnvironment };

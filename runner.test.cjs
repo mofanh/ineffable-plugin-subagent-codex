@@ -8,6 +8,7 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
+const { codexEnvironment } = require("./runner.cjs");
 
 const runner = path.join(__dirname, "runner.cjs");
 const native = String.raw`#!/usr/bin/env node
@@ -84,6 +85,50 @@ async function fixture(test, environment = {}) {
     return { finished, processHandle, cwd };
   };
 }
+
+test("uses the macOS HTTP proxy and merges bypass rules when the daemon has no explicit proxy", () => {
+  const environment = { PATH: "/usr/bin", no_proxy: "internal.example" };
+  const settings = `<dictionary> {
+  ExceptionsList : <array> {
+    0 : 10.0.0.0/8
+    1 : *.local
+    2 : localhost
+    3 : <local>
+  }
+  HTTPEnable : 1
+  HTTPPort : 7891
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7892
+  HTTPSProxy : ::1
+}`;
+  const bypass = "localhost,127.0.0.1,::1,10.0.0.0/8,.local,internal.example";
+  assert.deepEqual(codexEnvironment(environment, "darwin", () => settings), {
+    PATH: "/usr/bin",
+    HTTP_PROXY: "http://127.0.0.1:7891",
+    HTTPS_PROXY: "http://[::1]:7892",
+    NO_PROXY: bypass,
+    no_proxy: bypass,
+  });
+});
+
+test("preserves explicit or non-macOS proxy settings and ignores invalid system proxies", () => {
+  const explicit = { https_proxy: "http://proxy.example:8080", no_proxy: "localhost" };
+  const readUnexpectedly = () => assert.fail("unexpected macOS proxy discovery");
+  assert.equal(codexEnvironment(explicit, "darwin", readUnexpectedly), explicit);
+  const environment = { PATH: "/usr/bin" };
+  assert.equal(codexEnvironment(environment, "linux", readUnexpectedly), environment);
+  const invalid = `<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 7891
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : user:password@proxy.example
+}`;
+  assert.equal(codexEnvironment(environment, "darwin", () => invalid), environment);
+  assert.equal(codexEnvironment(environment, "darwin", () => ""), environment);
+});
 
 test("uses one ephemeral thread and prefers the associated final answer", { timeout: 5000 }, async (t) => {
   const run = await fixture(t);
