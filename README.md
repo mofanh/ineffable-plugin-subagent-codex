@@ -1,0 +1,23 @@
+# Ineffable Codex 子智能体插件
+
+把当前会话中的一项任务委派给所选 Sandbox 上的原生 Codex，并将回答返回给主 Agent。每次委派使用独立的临时线程，通过 `subagent_codex` 接收任务和工作目录，按只读权限执行。
+
+## 安装与使用
+
+1. 更新到支持链接安装插件的 Ineffable Gateway 和 Sandbox daemon。
+2. 在目标 Unix Sandbox 的执行账号下准备 Node.js 22 或以上版本，并确保 `codex` 在 `PATH` 中、已登录且有可用模型。
+3. 打开 Ineffable 的「插件 → 添加插件」，粘贴 `https://github.com/mofanh/ineffable-plugin-subagent-codex`，检查版本，选择在线的 Sandbox 并安装启用。[查看发布版本](https://github.com/mofanh/ineffable-plugin-subagent-codex/releases)
+4. 在会话中选择同一个 Sandbox，例如发送「请让 Codex 检查当前项目的目录结构并做简短总结」。任务遵循会话的工具审批设置，可从会话活动中查看结果。
+
+仓库链接安装最新正式版。需要固定版本时，粘贴对应的 Release 页面链接。插件可在安装列表启停，停用后停止接收新任务，已开始的任务继续结算。
+
+## 开发与打包
+
+```sh
+node --test runner.test.cjs
+node package.cjs /tmp/ineffable-plugin-releases 1.0.0
+```
+
+使用标签 `v1.0.0` 发布。将 `subagent-codex-1.0.0/release/` 中的 `ineffable-plugin.json` 和 `ineffable-plugin-runner` 原样上传为 Release 附件。安装器使用清单中的 SHA-256 校验运行文件。
+
+在 Sandbox 的执行账号下运行 `node runner.cjs --diagnose` 可检查原生 Codex 的登录类型和可用模型。部署者需要手动登记时，可使用打包目录里的 `gateway/` 和 `sandbox/` 文件。
