@@ -4,27 +4,45 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - 'release/v*'
+
+concurrency:
+  group: plugin-release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   package:
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Resolve existing release tag
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#release/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ steps.target.outputs.tag }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Test and package
+        env:
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${RELEASE_TAG#v}"
           node --test runner.test.cjs
           node package.cjs "$RUNNER_TEMP/plugin" "$version"
           mkdir "$RUNNER_TEMP/assets"
@@ -49,8 +67,9 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.package.outputs.tag }}
         shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Codex 子智能体插件 $GITHUB_REF_NAME" --generate-notes \
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Codex 子智能体插件 $RELEASE_TAG" --generate-notes \
             release-assets/ineffable-plugin.json release-assets/ineffable-plugin-runner

@@ -20,6 +20,6 @@ node --test runner.test.cjs
 node package.cjs /tmp/ineffable-plugin-releases 1.0.2
 ```
 
-推送 `v1.0.2` 这样的版本标签会触发 GitHub Actions：先跑测试并打包，再将 `ineffable-plugin.json` 和 `ineffable-plugin-runner` 上传为同名 Release 的附件。手动发布时，也可将本地 `subagent-codex-1.0.2/release/` 中的两个文件原样上传。安装器使用清单中的 SHA-256 校验运行文件。
+推送 `v1.0.2` 这样的版本标签会触发 GitHub Actions：先跑测试并打包，再将 `ineffable-plugin.json` 和 `ineffable-plugin-runner` 上传为同名 Release 的附件。若已有标签未触发构建，可将默认分支上的工作流推送到同名发布分支（例如 `git push origin HEAD:refs/heads/release/v1.0.2`）；打包仍使用已有标签对应的源码，不移动标签。手动发布时，也可将本地 `subagent-codex-1.0.2/release/` 中的两个文件原样上传。安装器使用清单中的 SHA-256 校验运行文件。
 
 在 Sandbox 的执行账号下运行 `node runner.cjs --diagnose` 可检查原生 Codex 的登录类型和可用模型。部署者需要手动登记时，可使用打包目录里的 `gateway/` 和 `sandbox/` 文件。
