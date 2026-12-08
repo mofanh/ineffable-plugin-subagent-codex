@@ -1,0 +1,56 @@
+name: Package plugin release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          node --test runner.test.cjs
+          node package.cjs "$RUNNER_TEMP/plugin" "$version"
+          mkdir "$RUNNER_TEMP/assets"
+          cp "$RUNNER_TEMP/plugin/subagent-codex-$version/release/ineffable-plugin"{.json,-runner} "$RUNNER_TEMP/assets/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-release
+          path: ${{ runner.temp }}/assets/
+          if-no-files-found: error
+
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-release
+          path: release-assets
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Codex 子智能体插件 $GITHUB_REF_NAME" --generate-notes \
+            release-assets/ineffable-plugin.json release-assets/ineffable-plugin-runner
