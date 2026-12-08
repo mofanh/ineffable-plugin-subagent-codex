@@ -5,7 +5,7 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [destination, version = "1.0.0"] = process.argv.slice(2);
+const [destination, version = "1.1.0"] = process.argv.slice(2);
 if (!destination || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/.test(version) || version.length > 64) {
   console.error("Usage: node package.cjs OUTPUT_DIRECTORY [VERSION]");
   process.exit(2);
@@ -16,12 +16,12 @@ const source = fs.readFileSync(path.join(__dirname, "runner.cjs"), "utf8");
 if (source.split(developmentVersion).length !== 2) throw new Error("Runner release marker must appear once");
 const runner = source.replace(developmentVersion, () => "const RELEASE_VERSION = " + JSON.stringify(version) + ";");
 const digest = createHash("sha256").update(runner).digest("hex");
-const identity = { id, version, digest: "sha256:" + digest, protocol_version: 1 };
+const identity = { id, version, digest: "sha256:" + digest, protocol_version: 2 };
 const manifest = {
   package: identity,
   tool_name: "subagent_codex",
   display_name: "Codex",
-  description: "Delegate one self-contained task to native Codex in the selected Sandbox with workspace-write permissions and return its final answer. The task may modify files in the specified working directory.",
+  description: "Delegate a self-contained task to native Codex in the selected Sandbox. It can read and edit the working directory, edit additional requested directories, and run local tests. Returns its final answer.",
 };
 const output = path.resolve(destination);
 fs.mkdirSync(output, { recursive: true });

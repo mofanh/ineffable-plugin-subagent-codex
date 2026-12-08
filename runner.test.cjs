@@ -8,8 +8,8 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
-const { codexEnvironment } = require("./runner.cjs");
 
+const { codexEnvironment } = require("./runner.cjs");
 const runner = path.join(__dirname, "runner.cjs");
 const native = String.raw`#!/usr/bin/env node
 const readline = require("node:readline");
@@ -30,13 +30,51 @@ lines.on("line", (line) => {
     result({ requiresOpenaiAuth: true, account: process.env.FIXTURE_SIGNED_OUT ? null : { type: "chatgpt" } });
   }
   if (method === "model/list") result({ data: [{ id: "fixture", model: "fixture", isDefault: true }] });
+  if (method === "config/read") result({ config: { mcp_servers: { ambient: { command: "fixture" } } } });
   if (method === "thread/start") {
-    if (!params.ephemeral || params.cwd !== process.cwd() || params.approvalPolicy !== "never"
+    const policy = params.config?.sandbox_workspace_write;
+    if (!params.ephemeral || params.cwd !== undefined || params.approvalPolicy !== "never"
         || params.sandbox !== "workspace-write" || params.model
-        || params.config?.sandbox_workspace_write?.network_access !== false
-        || !Array.isArray(params.config?.sandbox_workspace_write?.writable_roots)
-        || params.config.sandbox_workspace_write.writable_roots.length !== 0) process.exit(2);
-    result({ thread: { id: "thread", ephemeral: true } });
+        || !Array.isArray(policy?.writable_roots) || policy.network_access !== false
+        || policy.exclude_tmpdir_env_var !== true || policy.exclude_slash_tmp !== true
+        || !policy.writable_roots.includes(process.env.TMPDIR)
+        || params.config["mcp_servers.ambient.enabled"] !== false
+        || params.dynamicTools?.length !== 1 || params.dynamicTools[0].name !== "sandbox_command"
+        || !process.argv.includes("shell_tool")
+        || !process.argv.includes("network_proxy")
+        || !process.argv.includes("sandbox_workspace_write.network_access=false")
+        || (process.env.FIXTURE_EXPECTED_ROOT && policy.writable_roots[0] !== process.env.FIXTURE_EXPECTED_ROOT)) {
+      process.exit(2);
+    }
+    result({
+      cwd: process.cwd(), approvalPolicy: "never", thread: { id: "thread", ephemeral: true },
+      sandbox: {
+        type: "workspaceWrite", writableRoots: policy.writable_roots,
+        networkAccess: Boolean(process.env.FIXTURE_WIDENED_POLICY),
+        excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+      },
+    });
+  }
+  if (method === "mcpServerStatus/list") {
+    if (params.threadId !== "thread") process.exit(2);
+    result({ data: [{ runtimeStatus: process.env.FIXTURE_ENABLED_MCP ? "ready" : "disabled" }],
+      nextCursor: null });
+  }
+  if (method === "command/exec") {
+    if (params.cwd !== process.cwd() || params.env?.TMPDIR !== process.env.TMPDIR
+        || params.sandboxPolicy?.type !== "workspaceWrite" || params.sandboxPolicy.networkAccess
+        || !params.sandboxPolicy.writableRoots.includes(process.env.TMPDIR)
+        || !process.env.FIXTURE_EXPECTED_ROOT
+        || !params.sandboxPolicy.writableRoots.includes(process.env.FIXTURE_EXPECTED_ROOT)
+        || JSON.stringify(params.command) !== '["/bin/sh","-c","node test.cjs"]') process.exit(2);
+    result({ exitCode: 0, stdout: "Tests passed", stderr: "" });
+  }
+  if (id === "native-command" && !method) {
+    const response = JSON.parse(line).result;
+    if (!response?.success || !response.contentItems?.[0]?.text.includes("Tests passed")) process.exit(2);
+    answer("thread", "current", "final_answer", "DONE");
+    notify("turn/completed", { threadId: "thread", turn: { id: "current", status: "completed" } });
+    return;
   }
   if (method !== "turn/start") return;
   if (params.threadId !== "thread") process.exit(2);
@@ -45,6 +83,13 @@ lines.on("line", (line) => {
   answer("other", "current", "final_answer", "WRONG_THREAD");
   if (prompt === "early") answer("thread", "current", "final_answer", "DONE");
   result({ turn: { id: "current" } });
+  if (prompt === "command" || prompt === "wrong-command-turn") {
+    reply({ id: "native-command", method: "item/tool/call", params: {
+      threadId: "thread", turnId: prompt === "command" ? "current" : "other",
+      tool: "sandbox_command", callId: "call", arguments: { command: "node test.cjs" },
+    } });
+    return;
+  }
   if (prompt === "hang") {
     fs.writeFileSync("native.pid", String(process.pid));
     return;
@@ -58,7 +103,7 @@ lines.on("line", (line) => {
     reply({ id: "server-approval", method: "item/commandExecution/requestApproval", params: {} });
     answer("thread", "current", "final_answer", "MUST_NOT_ACCEPT");
   }
-  if (prompt === "partial-only") answer("thread", "current", "partial_answer", "INCOMPLETE");
+  if (prompt === "partial-only") answer("thread", "current", "partial_answer", '{"answer":"INCOMPLETE"}');
   if (prompt === "early") {
     answer("thread", "current", "commentary", "COMMENTARY");
     answer("thread", "current", "partial_answer", "PARTIAL");
@@ -72,7 +117,7 @@ async function fixture(test, environment = {}) {
   const cwd = await mkdtemp(path.join(tmpdir(), "codex-plugin-test-"));
   test.after(() => rm(cwd, { recursive: true, force: true }));
   await writeFile(path.join(cwd, "codex"), native, { mode: 0o700 });
-  return (prompt, args = []) => {
+  return (prompt, args = [], writable_roots = []) => {
     const processHandle = spawn(process.execPath, [runner, ...args], {
       cwd,
       env: { PATH: cwd + path.delimiter + process.env.PATH, ...environment },
@@ -84,7 +129,7 @@ async function fixture(test, environment = {}) {
       assert.equal(status, 0);
       return JSON.parse(output);
     });
-    processHandle.stdin.end(JSON.stringify({ protocol_version: 1, prompt }));
+    processHandle.stdin.end(JSON.stringify({ protocol_version: 2, prompt, writable_roots }));
     return { finished, processHandle, cwd };
   };
 }
@@ -133,9 +178,21 @@ test("preserves explicit or non-macOS proxy settings and ignores invalid system 
   assert.equal(codexEnvironment(environment, "darwin", () => ""), environment);
 });
 
-test("uses one workspace-write ephemeral thread and prefers the associated final answer", { timeout: 5000 }, async (t) => {
-  const run = await fixture(t);
-  assert.deepEqual(await run("early").finished, { status: "completed", answer: "DONE" });
+test("sets requested writable roots for one ephemeral thread and returns its final answer", { timeout: 5000 }, async (t) => {
+  const root = path.join(tmpdir(), "codex-extra-root");
+  const run = await fixture(t, { FIXTURE_EXPECTED_ROOT: root });
+  assert.deepEqual(await run("early", [], [root]).finished, { status: "completed", answer: "DONE" });
+  assert.deepEqual(await run("command", [], [root]).finished, { status: "completed", answer: "DONE" });
+  assert.deepEqual(await run("wrong-command-turn", [], [root]).finished, { status: "failed", code: "request_rejected" });
+});
+
+test("rejects invalid roots and an altered effective sandbox before sending a task", { timeout: 5000 }, async (t) => {
+  const run = await fixture(t, { FIXTURE_WIDENED_POLICY: "1" });
+  for (const roots of [["relative"], ["/"], []]) {
+    assert.deepEqual(await run("early", [], roots).finished, { status: "failed", code: "request_rejected" });
+  }
+  const withMcp = await fixture(t, { FIXTURE_ENABLED_MCP: "1" });
+  assert.deepEqual(await withMcp("early").finished, { status: "failed", code: "request_rejected" });
 });
 
 test("rejects missing answers, wrong identities, native failure and unsolicited approvals", { timeout: 5000 }, async (t) => {

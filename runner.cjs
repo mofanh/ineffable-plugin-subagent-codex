@@ -2,14 +2,41 @@
 "use strict";
 
 const { spawn, spawnSync } = require("node:child_process");
-const { once } = require("node:events");
 const { isIP } = require("node:net");
+const { once } = require("node:events");
+const { mkdtemp, realpath, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const { isAbsolute, join, resolve, parse } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const MAX_PROMPT_BYTES = 32 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
 const MAX_RPC_LINE_BYTES = 1024 * 1024;
+const MAX_WRITABLE_ROOTS = 16;
+const MAX_PATH_BYTES = 4096;
+const MAX_REQUEST_BYTES = (MAX_PROMPT_BYTES + MAX_WRITABLE_ROOTS * MAX_PATH_BYTES) * 6 + 512;
 const RELEASE_VERSION = "0.0.0-dev";
+const SCOPED_FEATURES = [
+  "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
+  "--disable", "skill_mcp_dependency_install", "--disable", "shell_tool",
+  "--disable", "shell_snapshot", "--disable", "request_permissions_tool",
+  "--disable", "network_proxy", "-c", "sandbox_workspace_write.network_access=false",
+  "-c", "agents.enabled=false", "-c", "notify=[]",
+];
+const APP_SERVER_ARGS = ["app-server", "--listen", "stdio://"];
+const COMMAND_TOOL = {
+  type: "function",
+  name: "sandbox_command",
+  description: "Run a shell command in the task directory. Use it to inspect files, make edits, and run tests or builds. Returns exit code, stdout, and stderr.",
+  inputSchema: {
+    type: "object",
+    properties: { command: { type: "string" } },
+    required: ["command"],
+    additionalProperties: false,
+  },
+};
+const MAX_CONCURRENT_COMMANDS = 4;
+const MAX_COMMAND_OUTPUT_BYTES = 16 * 1024;
 
 class DelegationError extends Error {
   constructor(code) {
@@ -75,7 +102,7 @@ async function readTask(stream) {
   let size = 0;
   for await (const chunk of stream) {
     size += chunk.length;
-    if (size > MAX_PROMPT_BYTES * 6 + 128) fail("request_rejected");
+    if (size > MAX_REQUEST_BYTES) fail("request_rejected");
     chunks.push(chunk);
   }
   let task;
@@ -84,9 +111,13 @@ async function readTask(stream) {
   } catch {
     fail("request_rejected");
   }
-  if (!task || Object.keys(task).length !== 2 || task.protocol_version !== 1
+  if (!task || Object.keys(task).length !== 3 || task.protocol_version !== 2
       || typeof task.prompt !== "string" || !task.prompt.trim()
-      || Buffer.byteLength(task.prompt) > MAX_PROMPT_BYTES) {
+      || Buffer.byteLength(task.prompt) > MAX_PROMPT_BYTES
+      || !Array.isArray(task.writable_roots) || task.writable_roots.length > MAX_WRITABLE_ROOTS
+      || !task.writable_roots.every((root) => typeof root === "string" && isAbsolute(root)
+        && resolve(root) !== parse(root).root && !root.includes("\0")
+        && Buffer.byteLength(root) <= MAX_PATH_BYTES)) {
     fail("request_rejected");
   }
   return task;
@@ -121,19 +152,13 @@ async function* messages(stream) {
 }
 
 class AppServer {
-  constructor() {
-    this.child = spawn("codex", ["app-server", "--listen", "stdio://"], {
-      env: codexEnvironment(process.env, process.platform, readMacProxySettings),
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    this.child.stdin.on("error", () => {});
-    this.start = once(this.child, "spawn").catch(() => fail("backend_unavailable"));
-    this.closed = new Promise((resolve) => this.child.once("close", resolve));
-    this.messages = messages(this.child.stdout);
+  constructor(child) {
+    this.child = child;
+    this.messages = messages(child.stdout);
     this.nextId = 1;
+    this.pendingCommands = new Map();
     this.threadId = null;
     this.turnId = null;
-    this.deniedRequest = false;
   }
 
   send(message) {
@@ -141,34 +166,32 @@ class AppServer {
   }
 
   interrupt() {
-    if (this.threadId && this.turnId && !this.child.stdin.destroyed) {
-      this.send({ id: this.nextId++, method: "turn/interrupt", params: {
-        threadId: this.threadId, turnId: this.turnId,
-      } });
+    if (this.child.stdin.destroyed) return;
+    for (const { processId } of this.pendingCommands.values()) {
+      this.send({ id: this.nextId++, method: "command/exec/terminate", params: { processId } });
     }
-    this.child.kill("SIGTERM");
-    this.child.stdout.destroy();
+    if (this.threadId && this.turnId) {
+      this.send({ id: this.nextId++, method: "turn/interrupt",
+        params: { threadId: this.threadId, turnId: this.turnId } });
+    }
   }
 
   async receive() {
-    for (;;) {
-      const { value, done } = await this.messages.next();
-      if (done) fail("invalid_result");
-      if (value.id !== undefined && typeof value.method === "string") {
-        // The parent has no interactive approval channel inside a native turn.
-        this.deniedRequest = true;
-        this.send({ id: value.id, error: { code: -32601, message: "Interactive requests are unavailable in delegated turns" } });
-      } else {
-        return value;
-      }
-    }
+    const { value, done } = await this.messages.next();
+    if (done) fail("invalid_result");
+    return value;
   }
 
-  async request(method, params, onNotification = () => {}) {
+  async request(method, params, defer = null) {
     const id = this.nextId++;
     this.send({ id, method, params });
     for (;;) {
       const message = await this.receive();
+      if (message.id !== undefined && typeof message.method === "string") {
+        if (!defer) fail("request_rejected");
+        defer(message);
+        continue;
+      }
       if (message.id === id) {
         if (message.error) {
           fail(message.error.code === 401 ? "authentication_required" : "request_rejected");
@@ -176,101 +199,220 @@ class AppServer {
         if (!message.result || typeof message.result !== "object") fail("invalid_result");
         return message.result;
       }
-      onNotification(message);
+      if (defer) defer(message);
     }
   }
 
-  async initialize() {
-    await this.start;
+  async initialize(scoped) {
     await this.request("initialize", {
       clientInfo: { name: "ineffable-subagent-codex", title: "Ineffable Codex delegation", version: RELEASE_VERSION },
-      capabilities: { experimentalApi: false },
+      capabilities: { experimentalApi: scoped },
     });
     this.send({ method: "initialized" });
   }
 
-  async run(prompt) {
+  async prepare(cwd, writableRoots) {
     const account = await this.request("account/read", { refreshToken: false });
     if (account.requiresOpenaiAuth && !account.account) fail("authentication_required");
-    const { thread } = await this.request("thread/start", {
-      cwd: process.cwd(),
+    const { config } = await this.request("config/read", { cwd, includeLayers: false });
+    if (!config || typeof config !== "object" || Array.isArray(config)) fail("invalid_result");
+    const serverNames = Object.keys(config.mcp_servers ?? {});
+    if (serverNames.some((name) => !/^[a-zA-Z0-9_-]+$/.test(name))) fail("request_rejected");
+    const mcpOverrides = Object.fromEntries(
+      serverNames.map((name) => [`mcp_servers.${name}.enabled`, false]),
+    );
+    const sandboxConfig = {
+      writable_roots: writableRoots,
+      network_access: false,
+      exclude_tmpdir_env_var: true,
+      exclude_slash_tmp: true,
+    };
+    const started = await this.request("thread/start", {
       ephemeral: true,
       approvalPolicy: "never",
       sandbox: "workspace-write",
-      config: { sandbox_workspace_write: { writable_roots: [], network_access: false } },
+      config: { ...mcpOverrides, sandbox_workspace_write: sandboxConfig },
+      dynamicTools: [COMMAND_TOOL],
     });
+    const { thread, sandbox } = started;
     if (!thread || thread.ephemeral !== true || typeof thread.id !== "string" || !thread.id) {
       fail("invalid_result");
     }
-    this.threadId = thread.id;
+    if (started.cwd !== cwd || started.approvalPolicy !== "never"
+        || sandbox?.type !== "workspaceWrite" || sandbox.networkAccess !== false
+        || sandbox.excludeTmpdirEnvVar !== true || sandbox.excludeSlashTmp !== true
+        || !Array.isArray(sandbox.writableRoots) || sandbox.writableRoots.length !== writableRoots.length
+        || !writableRoots.every((root) => sandbox.writableRoots.includes(root))) {
+      fail("request_rejected");
+    }
+    let cursor = null;
+    const cursors = new Set();
+    do {
+      const { data, nextCursor } = await this.request("mcpServerStatus/list", {
+        threadId: thread.id, limit: 100, detail: "toolsAndAuthOnly", cursor,
+      });
+      if (!Array.isArray(data) || data.some((server) => server?.runtimeStatus !== "disabled")) {
+        fail("request_rejected");
+      }
+      if (nextCursor != null && (typeof nextCursor !== "string" || cursors.has(nextCursor))) {
+        fail("invalid_result");
+      }
+      cursor = nextCursor;
+      cursors.add(cursor);
+    } while (cursor);
+    return { threadId: thread.id, sandbox };
+  }
+
+  commandReply(id, success, text) {
+    this.send({ id, result: { success, contentItems: [{ type: "inputText", text }] } });
+  }
+
+  dispatchCommand(message, scope, turnId) {
+    const { params } = message;
+    if (message.method !== "item/tool/call" || params?.threadId !== scope.threadId
+        || params.turnId !== turnId || params.tool !== COMMAND_TOOL.name || params.namespace != null) {
+      fail("request_rejected");
+    }
+    const command = params.arguments?.command;
+    if (typeof command !== "string" || !command.trim() || command.includes("\0")
+        || Buffer.byteLength(command) > MAX_PROMPT_BYTES || Object.keys(params.arguments).length !== 1) {
+      this.commandReply(message.id, false, "Provide a nonempty shell command.");
+      return;
+    }
+    if (this.pendingCommands.size >= MAX_CONCURRENT_COMMANDS) {
+      this.commandReply(message.id, false, "Wait for earlier commands to finish, then retry.");
+      return;
+    }
+    const id = this.nextId++;
+    const processId = `delegation-command-${id}`;
+    this.pendingCommands.set(id, { requestId: message.id, processId });
+    // The standalone command API applies the validated task policy to every command.
+    this.send({
+      id, method: "command/exec", params: {
+        command: ["/bin/sh", "-c", command],
+        cwd: scope.cwd,
+        env: { TMPDIR: scope.scratch },
+        sandboxPolicy: scope.sandbox,
+        processId,
+        disableTimeout: true,
+        outputBytesCap: MAX_COMMAND_OUTPUT_BYTES,
+      },
+    });
+  }
+
+  async run(prompt, scope) {
     const early = [];
     const { turn } = await this.request("turn/start", {
-      threadId: this.threadId,
+      threadId: scope.threadId,
       input: [{ type: "text", text: prompt, text_elements: [] }],
-    }, (notification) => {
-      if (notification.params?.threadId !== this.threadId
-          || !["item/completed", "turn/completed"].includes(notification.method)) return;
-      if (early.length >= 32) fail("invalid_result");
-      early.push(notification);
+    }, (message) => {
+      if (message.id !== undefined || (message.params?.threadId === scope.threadId
+          && ["item/completed", "turn/completed"].includes(message.method))) {
+        if (early.length >= 32) fail("invalid_result");
+        early.push(message);
+      }
     });
     if (!turn || typeof turn.id !== "string" || !turn.id) fail("invalid_result");
+    this.threadId = scope.threadId;
     this.turnId = turn.id;
-
     const answers = new Map();
     for (;;) {
-      const notification = early.length > 0 ? early.shift() : await this.receive();
-      const params = notification.params;
-      if (params?.threadId !== this.threadId) continue;
-      if (notification.method === "item/completed" && params.turnId === this.turnId
+      const message = early.length ? early.shift() : await this.receive();
+      if (message.id !== undefined && typeof message.method === "string") {
+        this.dispatchCommand(message, scope, turn.id);
+        continue;
+      }
+      if (this.pendingCommands.has(message.id)) {
+        const { requestId } = this.pendingCommands.get(message.id);
+        this.pendingCommands.delete(message.id);
+        const { result } = message;
+        if (message.error) {
+          this.commandReply(requestId, false, "The native sandbox could not run the command.");
+        } else if (Number.isInteger(result?.exitCode) && typeof result.stdout === "string"
+            && typeof result.stderr === "string") {
+          this.commandReply(requestId, result.exitCode === 0, JSON.stringify({
+            exit_code: result.exitCode, stdout: result.stdout, stderr: result.stderr,
+          }));
+        } else {
+          fail("invalid_result");
+        }
+        continue;
+      }
+      const params = message.params;
+      if (params?.threadId !== scope.threadId) continue;
+      if (message.method === "item/completed" && params.turnId === turn.id
           && params.item?.type === "agentMessage") {
         const { phase, text } = params.item;
         if (phase === "commentary" || phase === "partial_answer") continue;
         if (typeof text !== "string" || Buffer.byteLength(text) > MAX_RESULT_BYTES
-            || ![null, undefined, "final_answer"].includes(phase)) {
-          fail("invalid_result");
-        }
+            || ![null, undefined, "final_answer"].includes(phase)) fail("invalid_result");
         if (text.trim()) answers.set(phase ?? null, text);
       }
-      if (notification.method !== "turn/completed" || params.turn?.id !== this.turnId) continue;
-      if (this.deniedRequest) fail("request_rejected");
+      if (message.method !== "turn/completed" || params.turn?.id !== turn.id) continue;
       if (params.turn.status !== "completed") fail("backend_failed");
       const answer = answers.get("final_answer") ?? answers.get(null);
-      if (!answer) fail("invalid_result");
+      if (!answer || this.pendingCommands.size) fail("invalid_result");
       return { status: "completed", answer };
     }
   }
-
-  async close() {
-    this.child.stdin.end();
-    if (await this.waitClose(175)) return;
-    this.child.kill("SIGTERM");
-    if (await this.waitClose(150)) return;
-    this.child.kill("SIGKILL");
-    if (!await this.waitClose(150)) fail("backend_failed");
-  }
-
-  async waitClose(ms) {
-    return Promise.race([this.closed.then(() => true), delay(ms, false, { ref: false })]);
-  }
 }
 
-async function withServer(action) {
-  const server = new AppServer();
-  const terminate = () => server.interrupt();
+async function withServer(action, flags, options = {}) {
+  const child = spawn("codex", [...APP_SERVER_ARGS, ...flags], {
+    stdio: ["pipe", "pipe", "ignore"],
+    env: codexEnvironment(options.env ?? process.env, process.platform, readMacProxySettings),
+  });
+  child.stdin.on("error", () => {});
+  const server = new AppServer(child);
+  const started = once(child, "spawn").catch(() => fail("backend_unavailable"));
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  const waitClose = (ms) => Promise.race([closed.then(() => true), delay(ms, false, { ref: false })]);
+  let cancelled = false;
+  const terminate = () => {
+    cancelled = true;
+    server.interrupt();
+    child.stdout.destroy();
+  };
   process.once("SIGTERM", terminate);
   process.once("SIGINT", terminate);
-  const timer = setTimeout(terminate, 115_000);
+  const timer = options.timeoutMs === undefined ? undefined : setTimeout(terminate, options.timeoutMs);
   try {
-    await server.initialize();
-    return await action(server);
+    await started;
+    await server.initialize(flags.length > 0);
+    const result = await action(server);
+    if (cancelled) fail("backend_failed");
+    return result;
   } finally {
     clearTimeout(timer);
     try {
-      await server.close();
+      child.stdin.end();
+      if (!await waitClose(175)) {
+        child.kill("SIGTERM");
+        if (!await waitClose(150)) {
+          child.kill("SIGKILL");
+          if (!await waitClose(150)) fail("backend_failed");
+        }
+      }
     } finally {
       process.removeListener("SIGTERM", terminate);
       process.removeListener("SIGINT", terminate);
     }
+  }
+}
+
+async function runTask({ prompt, writable_roots: requestedRoots }) {
+  const cwd = process.cwd();
+  if (cwd === parse(cwd).root) fail("request_rejected");
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "ineffable-codex-job-"));
+  try {
+    const roots = [...requestedRoots, scratch];
+    const env = { ...process.env, TMPDIR: scratch };
+    return await withServer(async (server) => {
+      const scope = await server.prepare(cwd, roots);
+      return server.run(prompt, { ...scope, cwd, scratch });
+    }, SCOPED_FEATURES, { env });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
 }
 
@@ -281,11 +423,11 @@ async function main() {
       const { data } = await server.request("model/list", { limit: 25, includeHidden: false });
       return { requires_openai_auth: requiresOpenaiAuth, account_type: account?.type ?? null,
         models: Array.isArray(data) ? data.map(({ id, model, isDefault }) => ({ id, model, is_default: isDefault })) : [] };
-    });
+    }, [], { timeoutMs: 115_000 });
   }
   if (process.argv.length !== 2) fail("request_rejected");
   const task = await readTask(process.stdin);
-  return withServer((server) => server.run(task.prompt));
+  return runTask(task);
 }
 
 if (require.main === module) {
