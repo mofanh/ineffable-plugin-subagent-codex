@@ -21,7 +21,7 @@ const manifest = {
   package: identity,
   tool_name: "subagent_codex",
   display_name: "Codex",
-  description: "Delegate one self-contained read-only task to native Codex in the selected Sandbox and return its final answer.",
+  description: "Delegate one self-contained task to native Codex in the selected Sandbox with workspace-write permissions and return its final answer. The task may modify files in the specified working directory.",
 };
 const output = path.resolve(destination);
 fs.mkdirSync(output, { recursive: true });

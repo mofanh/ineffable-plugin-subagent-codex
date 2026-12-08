@@ -196,7 +196,8 @@ class AppServer {
       cwd: process.cwd(),
       ephemeral: true,
       approvalPolicy: "never",
-      sandbox: "read-only",
+      sandbox: "workspace-write",
+      config: { sandbox_workspace_write: { writable_roots: [], network_access: false } },
     });
     if (!thread || thread.ephemeral !== true || typeof thread.id !== "string" || !thread.id) {
       fail("invalid_result");

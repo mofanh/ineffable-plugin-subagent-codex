@@ -32,7 +32,10 @@ lines.on("line", (line) => {
   if (method === "model/list") result({ data: [{ id: "fixture", model: "fixture", isDefault: true }] });
   if (method === "thread/start") {
     if (!params.ephemeral || params.cwd !== process.cwd() || params.approvalPolicy !== "never"
-        || params.sandbox !== "read-only" || params.model) process.exit(2);
+        || params.sandbox !== "workspace-write" || params.model
+        || params.config?.sandbox_workspace_write?.network_access !== false
+        || !Array.isArray(params.config?.sandbox_workspace_write?.writable_roots)
+        || params.config.sandbox_workspace_write.writable_roots.length !== 0) process.exit(2);
     result({ thread: { id: "thread", ephemeral: true } });
   }
   if (method !== "turn/start") return;
@@ -130,7 +133,7 @@ test("preserves explicit or non-macOS proxy settings and ignores invalid system 
   assert.equal(codexEnvironment(environment, "darwin", () => ""), environment);
 });
 
-test("uses one ephemeral thread and prefers the associated final answer", { timeout: 5000 }, async (t) => {
+test("uses one workspace-write ephemeral thread and prefers the associated final answer", { timeout: 5000 }, async (t) => {
   const run = await fixture(t);
   assert.deepEqual(await run("early").finished, { status: "completed", answer: "DONE" });
 });
